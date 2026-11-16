@@ -12,7 +12,8 @@ module Main where
 import Control.Monad (foldM)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as B
-import Data.Map.Strict ((!))
+import Data.Char (isAlphaNum, isControl, isUpper)
+import qualified Data.Map.Strict as Map
 #if !MIN_VERSION_base(4,11,0)
 import Data.Semigroup ((<>))
 #endif
@@ -38,6 +39,7 @@ import System.IO as IO
 
 import Data.ProtoLens.Compiler.Generate.Commented (getModuleName)
 import Data.ProtoLens.Compiler.Generate
+import Data.ProtoLens.Compiler.ModuleName (protoModuleName)
 import Data.ProtoLens.Compiler.Plugin
 
 #if MIN_VERSION_ghc(9,0,0)
@@ -66,10 +68,15 @@ makeResponse dflags prog request = let
                   generateFiles opts dflags header
                       (request ^. #protoFile)
                       (request ^. #fileToGenerate)
+    -- Use a "--" line comment with control characters replaced by spaces so
+    -- arbitrary .proto paths (including extensions stripped by dropExtension)
+    -- cannot close or split the header comment.
     header :: FileDescriptorProto -> Text
-    header f = "{- This file was auto-generated from "
-                <> (f ^. #name)
-                <> " by the " <> pack prog <> " program. -}\n"
+    header f = "-- This file was auto-generated from "
+                <> singleLine (f ^. #name)
+                <> " by the " <> singleLine (pack prog) <> " program.\n"
+    singleLine :: Text -> Text
+    singleLine = T.map (\c -> if isControl c then ' ' else c)
     features = [ CodeGeneratorResponse'FEATURE_PROTO3_OPTIONAL
                , CodeGeneratorResponse'FEATURE_SUPPORTS_EDITIONS
                ]
@@ -115,32 +122,57 @@ generateFiles :: GenerateOptions -> DynFlags -> (FileDescriptorProto -> Text)
 generateFiles opts dflags header files toGenerate = do
   filesByName <- analyzeProtoFiles files
 
-  let modulesToBuild f =
-        generateModule opts (haskellModule f) (descriptor f) imports
-            (publicImports f)
-            (definitions f)
-            (collectEnvFromDeps deps filesByName)
-            (services f)
-        where
-          deps = descriptor f ^. #dependency
-          imports = Set.toAscList $ Set.fromList
-                    $ map (haskellModule . (filesByName !))
-                    $ filter (not . skipImport) deps
-          -- Like the C++ and Java generators, don't import known feature
-          -- protos when stripping nonfunctional codegen, since migrating to
-          -- Editions may add imports of them.
-          skipImport dep = stripNonfunctionalCodegen opts
-                           && dep `elem` knownFeatureProtos
+  -- Only validate `toGenerate` files and their direct `dependency` imports
+  -- (which cover all ModuleNames emitted for a generated file); `files` may
+  -- also include unused transitive or option-only descriptors whose paths do
+  -- not map to valid Haskell module names.
+  let lookupProto name = case Map.lookup name filesByName of
+        Nothing -> Left $ "Proto file not found in descriptors: " <> name
+        Just f
+          | isValidModuleName modName -> Right f
+          | otherwise -> Left $ "Invalid Haskell module name "
+              <> pack (show modName) <> " generated from " <> pack (show name)
+          where
+            modName = pack $ protoModuleName $ T.unpack name
 
+  -- Like the C++ and Java generators, don't import known feature protos
+  -- when stripping nonfunctional codegen, since migrating to Editions may
+  -- add imports of them.
+  let skipImport dep = stripNonfunctionalCodegen opts
+                       && dep `elem` knownFeatureProtos
 
-  -- The contents of the generated Haskell file for a given .proto file.
-  return [ ( moduleFilePath $ pack $ showPpr dflags (getModuleName modul)
-           , header (descriptor f) <> pack (showPpr dflags modul)
-           )
-         | fileName <- toGenerate
-         , let f = filesByName ! fileName
-         , modul <- modulesToBuild f
-         ]
+  let buildFile fileName = do
+        f <- lookupProto fileName
+        let deps = descriptor f ^. #dependency
+        depFiles <- mapM lookupProto deps
+        let imports = Set.toAscList $ Set.fromList
+                      [ haskellModule df
+                      | (dep, df) <- zip deps depFiles
+                      , not (skipImport dep)
+                      ]
+            modules = generateModule opts (haskellModule f) (descriptor f) imports
+                          (publicImports f)
+                          (definitions f)
+                          (collectEnvFromDeps deps filesByName)
+                          (services f)
+        -- The contents of the generated Haskell file for a given .proto file.
+        return [ ( moduleFilePath $ pack $ showPpr dflags (getModuleName modul)
+                 , header (descriptor f) <> pack (showPpr dflags modul)
+                 )
+               | modul <- modules
+               ]
+
+  concat <$> mapM buildFile toGenerate
+
+-- | Check whether a module name satisfies Haskell's dot-separated `ConId`
+-- syntax (`GHC.SourceGen` pretty-prints module names verbatim without checking).
+isValidModuleName :: Text -> Bool
+isValidModuleName s = all isValidComponent (T.splitOn "." s)
+  where
+    isValidComponent t = case T.uncons t of
+      Just (c, cs) -> isUpper c && T.all isIdentChar cs
+      Nothing -> False
+    isIdentChar c = isAlphaNum c || c == '_' || c == '\''
 
 -- | Protos that only define language-specific Editions features.
 -- Matches @IsKnownFeatureProto@ in protoc.
